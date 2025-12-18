@@ -1,0 +1,31 @@
+{
+  "$schema": "https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json",
+  "version": "0.2",
+  "language": "en",
+  "useGitignore": true,
+  "dictionaries": [
+    "typescript",
+    "node",
+    "html",
+    "css",
+    "npm",
+    "softwareTerms",
+    "companies"
+  ],
+  "ignorePaths": [
+    "pnpm-lock.yaml",
+    "/patches",
+    "/third-party",
+    "*.patch",
+    "/playwright-report",
+    "/playwright-results",
+    "*.json",
+    "*.html",
+    "*.xml",
+    "*.snap",
+    "*.svg",
+    "*.polyfill.js",
+    "*.pw.ts"
+  ],
+  "words": ["nantong", "nothrow"]
+}
