@@ -26,9 +26,8 @@ function ipToInt(ip: string): number {
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
     throw new Error(`非法 IP 地址: ${ip}`);
   }
-  return (
-    ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
-  );
+  const [a = 0, b = 0, c = 0, d = 0] = parts;
+  return ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
 }
 
 function intToIp(n: number): string {
@@ -42,10 +41,8 @@ function intToIp(n: number): string {
 
 /**
  * 在与 tabletIp/prefix 同段的子网中，挑选一个不与平板冲突的 Host IP。
- * 策略：
- *   - 先尝试平板 IP 末位 -1
- *   - 否则尝试末位 +1
- *   - 避开网络地址、广播地址、以及平板自身的 IP
+ * 策略：取平板 IP 末位 ±1，避开网络地址、广播地址、以及平板自身的 IP。
+ * 平板占住子网边界时另一个方向必然可用，所以 ±1 足以覆盖 prefix ≤ 30 的情况。
  */
 function pickHostIp(tabletIp: string, prefix: number): string {
   const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
@@ -53,13 +50,8 @@ function pickHostIp(tabletIp: string, prefix: number): string {
   const broadcast = (network | (~mask >>> 0)) >>> 0;
   const tabletInt = ipToInt(tabletIp);
 
-  const candidates = [tabletInt - 1, tabletInt + 1, network + 1, broadcast - 1];
-  for (const cand of candidates) {
-    if (
-      cand > network &&
-      cand < broadcast &&
-      cand !== tabletInt
-    ) {
+  for (const cand of [tabletInt - 1, tabletInt + 1]) {
+    if (cand > network && cand < broadcast && cand !== tabletInt) {
       return intToIp(cand >>> 0);
     }
   }
@@ -69,13 +61,35 @@ function pickHostIp(tabletIp: string, prefix: number): string {
 }
 
 // ============================================================
+// 通用轮询工具
+// ============================================================
+
+/**
+ * 立即执行一次 fn，之后每 intervalMs 重试，直到返回非 null/undefined 或超时。
+ * 超时返回 null，由调用方决定是报错还是降级处理。
+ */
+async function waitUntil<T>(
+  fn: () => Promise<T | null | undefined>,
+  timeoutMs: number,
+  intervalMs = 500
+): Promise<T | null> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const result = await fn();
+    if (result != null) return result;
+    await Bun.sleep(intervalMs);
+  }
+  return null;
+}
+
+// ============================================================
 // adb 工具
 // ============================================================
 
 interface AdbDevice {
   serial: string;
   state: string; // device | unauthorized | offline | ...
-  transport: "usb" | "tcp" | "unknown";
+  isUsb: boolean;
   model?: string;
 }
 
@@ -93,16 +107,14 @@ async function listAdbDevices(): Promise<AdbDevice[]> {
     const line = raw.trim();
     if (!line) continue;
     const parts = line.split(/\s+/);
-    const serial = parts[0];
-    const state = parts[1] ?? "unknown";
+    const serial = parts[0] ?? "";
+    if (!serial) continue;
     const rest = parts.slice(2).join(" ");
-    const isUsb = rest.includes("usb:");
-    const isTcp = /:\d+$/.test(serial);
     const modelMatch = rest.match(/model:([^\s]+)/);
     devices.push({
       serial,
-      state,
-      transport: isUsb ? "usb" : isTcp ? "tcp" : "unknown",
+      state: parts[1] ?? "unknown",
+      isUsb: rest.includes("usb:"),
       model: modelMatch?.[1],
     });
   }
@@ -112,17 +124,25 @@ async function listAdbDevices(): Promise<AdbDevice[]> {
 /**
  * 选择一个可用的 USB 设备：
  *  - 如果传入 serial 则优先使用该设备
- *  - 0 个 → 友好报错并退出
+ *  - 0 个 → 打印排查提示；默认退出进程，optional 时返回 null
  *  - 1 个 → 直接返回
  *  - 多个 → 通过 inquirer 让用户挑
  *
- * 对未授权、offline 等异常情况会输出对应的友好提示后退出
+ * 未授权、offline 等异常设备同样会打印提示：默认退出，optional 时返回 null。
+ * `down` 传 optional，这样设备已经拔掉时仍能继续做主机侧清理。
  */
 async function selectUsbDevice(
-  serialFilter?: string
-): Promise<AdbDevice> {
+  serialFilter?: string,
+  { optional = false }: { optional?: boolean } = {}
+): Promise<AdbDevice | null> {
   const devices = await listAdbDevices();
-  const usbDevices = devices.filter((d) => d.transport === "usb");
+  const usbDevices = devices.filter((d) => d.isUsb);
+
+  // 非 optional 场景下，提示已经打过了，这里直接结束进程
+  const bail = (): null => {
+    if (!optional) process.exit(1);
+    return null;
+  };
 
   if (usbDevices.length === 0) {
     console.error("❌ 没有检测到通过 USB 连接的 Android 设备");
@@ -131,7 +151,7 @@ async function selectUsbDevice(
     console.error("  1. 数据线是否插好（注意有些线只能充电，不能传输数据）");
     console.error("  2. 平板上是否已开启「开发者选项」→「USB 调试」");
     console.error("  3. 尝试拔出后重新插入 USB");
-    process.exit(1);
+    return bail();
   }
 
   // --device 优先：根据 serial 精确匹配
@@ -148,17 +168,15 @@ async function selectUsbDevice(
           `  - ${d.serial}  state=${d.state}  model=${d.model ?? "?"}`
         );
       }
-      process.exit(1);
+      return bail();
     }
-    assertDeviceUsable(matched);
-    return matched;
+    return isDeviceUsable(matched) ? matched : bail();
   }
 
   // 只有一个候选 → 直接用
   if (usbDevices.length === 1) {
-    const only = usbDevices[0];
-    assertDeviceUsable(only);
-    return only;
+    const only = usbDevices[0]!;
+    return isDeviceUsable(only) ? only : bail();
   }
 
   // 多设备 → 交互式选择
@@ -177,13 +195,15 @@ async function selectUsbDevice(
     choices,
   });
   const chosen = usbDevices.find((d) => d.serial === chosenSerial)!;
-  assertDeviceUsable(chosen);
-  return chosen;
+  return isDeviceUsable(chosen) ? chosen : bail();
 }
 
-/** 校验设备处于可用状态，否则输出对应错误并退出 */
-function assertDeviceUsable(d: AdbDevice): void {
-  if (d.state === "device") return;
+/**
+ * 设备是否处于可用状态。不可用时打印对应的排查提示并返回 false，
+ * 是否终止进程交给调用方决定。
+ */
+function isDeviceUsable(d: AdbDevice): boolean {
+  if (d.state === "device") return true;
 
   if (d.state === "unauthorized") {
     console.error(`❌ 设备 ${d.serial} 已连接但未授权 USB 调试`);
@@ -195,17 +215,23 @@ function assertDeviceUsable(d: AdbDevice): void {
     console.error(
       "如果没有弹窗，可以试试在平板上：「开发者选项」→「撤销 USB 调试授权」→ 重新插拔 USB"
     );
-    process.exit(1);
+    return false;
   }
 
   if (d.state === "offline") {
     console.error(`❌ 设备 ${d.serial} 当前为 offline 状态`);
     console.error("请尝试重新插拔 USB，或执行 `adb kill-server` 后重试");
-    process.exit(1);
+    return false;
   }
 
   console.error(`❌ 设备 ${d.serial} 当前状态为 "${d.state}"，无法使用`);
-  process.exit(1);
+  return false;
+}
+
+/** 收窄类型：selectUsbDevice 失败时已经给出提示，这里只负责结束进程 */
+function mustHaveDevice(d: AdbDevice | null): AdbDevice {
+  if (!d) process.exit(1);
+  return d;
 }
 
 async function adbShell(serial: string, command: string): Promise<string> {
@@ -282,15 +308,13 @@ async function waitForTabletInterface(
   model: string,
   timeoutMs = 15_000
 ): Promise<HardwarePort> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const port = await findTabletHardwarePort(model);
-    if (port) return port;
-    await Bun.sleep(500);
+  const port = await waitUntil(() => findTabletHardwarePort(model), timeoutMs);
+  if (!port) {
+    throw new Error(
+      `等待平板 USB 网络接口出现超时（macOS 端没看到匹配 model="${model}" 的硬件端口）`
+    );
   }
-  throw new Error(
-    `等待平板 USB 网络接口出现超时（macOS 端没看到匹配 model="${model}" 的硬件端口）`
-  );
+  return port;
 }
 
 async function getInterfaceIPv4(device: string): Promise<string | null> {
@@ -306,7 +330,7 @@ async function getInterfaceIPv4(device: string): Promise<string | null> {
 
 async function cmdSetup(opts: { device?: string }) {
   console.log("🔍 检查 adb 设备状态...");
-  const device = await selectUsbDevice(opts.device);
+  const device = mustHaveDevice(await selectUsbDevice(opts.device));
   if (!device.model) {
     console.error(
       `❌ 设备 ${device.serial} 没有返回 model 信息，无法自动匹配硬件端口`
@@ -327,10 +351,7 @@ async function cmdSetup(opts: { device?: string }) {
   }
 
   console.log("⏳ 等待平板侧 ncm0 拿到 IP...");
-  let tabletIp: string | null = null;
-  let tabletPrefix: number | null = null;
-  const tabletStart = Date.now();
-  while (Date.now() - tabletStart < 15_000) {
+  const tabletAddr = await waitUntil(async () => {
     const ip = (
       await adbShell(
         device.serial,
@@ -338,19 +359,15 @@ async function cmdSetup(opts: { device?: string }) {
       ).catch(() => "")
     ).trim();
     const m = ip.match(/(\d+\.\d+\.\d+\.\d+)\/(\d+)/);
-    if (m) {
-      tabletIp = m[1];
-      tabletPrefix = parseInt(m[2], 10);
-      break;
-    }
-    await Bun.sleep(500);
-  }
-  if (!tabletIp || tabletPrefix === null) {
+    return m ? { ip: m[1]!, prefix: parseInt(m[2]!, 10) } : null;
+  }, 15_000);
+  if (!tabletAddr) {
     console.error(
       "❌ 平板侧 ncm0 没有拿到 IP，平板可能未开启 USB 网络共享系统功能"
     );
     process.exit(1);
   }
+  const { ip: tabletIp, prefix: tabletPrefix } = tabletAddr;
   console.log(`   平板 ncm0 IP: ${tabletIp}/${tabletPrefix}`);
 
   // 根据平板的网段动态计算本机 IP/掩码
@@ -376,13 +393,10 @@ async function cmdSetup(opts: { device?: string }) {
   }
 
   // 等待接口拿到地址
-  let hostIp: string | null = null;
-  const hostStart = Date.now();
-  while (Date.now() - hostStart < 5_000) {
-    hostIp = await getInterfaceIPv4(port.device);
-    if (hostIp === hostIpPlanned) break;
-    await Bun.sleep(300);
-  }
+  const hostIp = await waitUntil(async () => {
+    const ip = await getInterfaceIPv4(port.device);
+    return ip === hostIpPlanned ? ip : null;
+  }, 5_000, 300);
 
   console.log("");
   console.log("🎉 USB Tethering 配置完成！");
@@ -402,7 +416,7 @@ async function cmdSetup(opts: { device?: string }) {
 // ============================================================
 
 async function cmdStatus(opts: { device?: string }) {
-  const device = await selectUsbDevice(opts.device);
+  const device = mustHaveDevice(await selectUsbDevice(opts.device));
   if (!device.model) {
     console.error(
       `❌ 设备 ${device.serial} 没有返回 model 信息，无法自动匹配硬件端口`
@@ -449,14 +463,11 @@ async function waitForAdbDevice(
   serial: string,
   timeoutMs = 15_000
 ): Promise<boolean> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  const found = await waitUntil(async () => {
     const devices = await listAdbDevices().catch(() => []);
-    const found = devices.find((d) => d.serial === serial);
-    if (found?.state === "device") return true;
-    await Bun.sleep(500);
-  }
-  return false;
+    return devices.find((d) => d.serial === serial && d.state === "device");
+  }, timeoutMs);
+  return found != null;
 }
 
 /**
@@ -466,29 +477,21 @@ async function getUsbFunctionsRobust(
   serial: string,
   timeoutMs = 12_000
 ): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
+  const out = await waitUntil(async () => {
     try {
-      const out = (await adbShell(serial, "svc usb getFunctions")).trim();
-      if (out) return out;
+      return (await adbShell(serial, "svc usb getFunctions")).trim() || null;
     } catch {
-      // 忽略，重试
+      return null;
     }
-    await Bun.sleep(500);
-  }
-  return "";
+  }, timeoutMs);
+  return out ?? "";
 }
 
 async function cmdDown(opts: { device?: string }) {
   console.log("🔍 检查 adb 设备状态...");
 
-  // down 时即使设备已经断开也允许只做主机侧的清理
-  let device: AdbDevice | null = null;
-  try {
-    device = await selectUsbDevice(opts.device);
-  } catch {
-    // selectUsbDevice 内部已经 process.exit，正常走不到这里
-  }
+  // down 时设备可能已经拔掉，允许没有设备，只做主机侧的清理
+  const device = await selectUsbDevice(opts.device, { optional: true });
 
   // 先尝试还原 USB 功能至 mtp（平板侧）
   if (device) {
@@ -531,14 +534,8 @@ async function cmdDown(opts: { device?: string }) {
   // 切换 USB 功能后 macOS 端硬件端口可能立刻消失，宽容地等一下
   let port: HardwarePort | null = null;
   if (device?.model) {
-    port = await findTabletHardwarePort(device.model);
-    if (!port) {
-      // 给 macOS 一点时间反映接口变化（有时硬件端口会延迟数秒才被刷新）
-      for (let i = 0; i < 5 && !port; i++) {
-        await Bun.sleep(500);
-        port = await findTabletHardwarePort(device.model);
-      }
-    }
+    const model = device.model;
+    port = await waitUntil(() => findTabletHardwarePort(model), 2_500);
   }
   if (port) {
     console.log(`🔧 将 macOS 接口 ${port.device} (${port.name}) 切回 DHCP...`);
@@ -548,8 +545,12 @@ async function cmdDown(opts: { device?: string }) {
         `⚠️  setdhcp 失败: ${result.stderr.toString().trim()}（可能需要 sudo）`
       );
     }
-  } else {
+  } else if (device) {
     console.log("ℹ️  macOS 上已经看不到对应的硬件端口，无需重置");
+  } else {
+    console.log(
+      "ℹ️  没有可用设备，跳过主机侧重置；若接口上仍有静态 IP，可手动执行 networksetup -setdhcp <接口名>"
+    );
   }
 
   console.log("✅ USB Tethering 已取消");
@@ -560,48 +561,23 @@ async function cmdDown(opts: { device?: string }) {
 // ============================================================
 
 /**
- * 在平板当前聚焦的输入框中通过 adb shell input text 输入指定文本。
+ * 在平板当前聚焦的输入框中通过 adb shell input text 输入 IPv4 地址。
  *
  * 注意事项：
  *  - 调用方需保证平板上已经聚焦到目标输入框（例如 Moonlight 的「Manual IP」）
- *  - `input text` 不会处理空格，需要用 %s 占位；这里通过分段输入规避
+ *  - 只接受 IPv4 字面量：本工具只需要输入 IP，收紧校验同时避免把调用方
+ *    传入的字符串直接拼进 shell 命令
  */
-async function inputTextToFocused(serial: string, text: string) {
-  // 把字符串按 shell 安全字符分段：
-  //  - 数字 / 点 / 字母 / - / : 等 IP 常见字符 → 直接 input text
-  //  - 空格 → input keyevent 62 (SPACE)
-  //  - 其它特殊字符兜底也走 input keyevent
-  const segments: Array<{ type: "text" | "key"; value: string }> = [];
-  let buf = "";
-  const flushBuf = () => {
-    if (buf) {
-      segments.push({ type: "text", value: buf });
-      buf = "";
-    }
-  };
-  for (const ch of text) {
-    if (ch === " ") {
-      flushBuf();
-      segments.push({ type: "key", value: "62" }); // KEYCODE_SPACE
-    } else {
-      buf += ch;
-    }
+async function inputTextToFocused(serial: string, ip: string) {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    throw new Error(`只能输入 IPv4 地址，收到: ${ip}`);
   }
-  flushBuf();
-
-  for (const seg of segments) {
-    if (seg.type === "text") {
-      // 用单引号包裹，确保 shell 不解释；input text 自己会处理点号、冒号等
-      await adbShell(serial, `input text '${seg.value}'`);
-    } else {
-      await adbShell(serial, `input keyevent ${seg.value}`);
-    }
-  }
+  await adbShell(serial, `input text '${ip}'`);
 }
 
 async function cmdTypeIp(opts: { ip?: string; device?: string }) {
   console.log("🔍 检查 adb 设备状态...");
-  const device = await selectUsbDevice(opts.device);
+  const device = mustHaveDevice(await selectUsbDevice(opts.device));
   console.log(`✅ 已找到 USB 设备: ${device.serial} (${device.model ?? "?"})`);
 
   // 决定要输入哪个 IP
@@ -657,44 +633,35 @@ const deviceOptionFlags = "-d, --device <serial>" as const;
 const deviceOptionDesc =
   "指定要使用的 adb 设备 serial（多个设备时跳过交互选择）";
 
-program
-  .command("setup")
-  .description("开启平板 USB Tethering 并自动配置本机 IP")
-  .option(deviceOptionFlags, deviceOptionDesc)
-  .action(async (opts) => {
+/** 统一的错误出口：把抛出的错误打成一行提示并退出 */
+function run<T>(fn: (opts: T) => Promise<void>) {
+  return async (opts: T) => {
     try {
-      await cmdSetup(opts);
+      await fn(opts);
     } catch (e) {
       console.error("❌ 发生错误:", (e as Error).message);
       process.exit(1);
     }
-  });
+  };
+}
+
+program
+  .command("setup")
+  .description("开启平板 USB Tethering 并自动配置本机 IP")
+  .option(deviceOptionFlags, deviceOptionDesc)
+  .action(run(cmdSetup));
 
 program
   .command("status")
   .description("显示当前本机在 USB 网桥上的 IP 地址等信息")
   .option(deviceOptionFlags, deviceOptionDesc)
-  .action(async (opts) => {
-    try {
-      await cmdStatus(opts);
-    } catch (e) {
-      console.error("❌ 发生错误:", (e as Error).message);
-      process.exit(1);
-    }
-  });
+  .action(run(cmdStatus));
 
 program
   .command("down")
   .description("取消 USB Tethering，将平板 USB 功能切回 mtp，本机接口切回 DHCP")
   .option(deviceOptionFlags, deviceOptionDesc)
-  .action(async (opts) => {
-    try {
-      await cmdDown(opts);
-    } catch (e) {
-      console.error("❌ 发生错误:", (e as Error).message);
-      process.exit(1);
-    }
-  });
+  .action(run(cmdDown));
 
 program
   .command("type-ip")
@@ -706,13 +673,6 @@ program
     "强制使用指定的 IP，而不是从本机 USB 网桥接口自动获取"
   )
   .option(deviceOptionFlags, deviceOptionDesc)
-  .action(async (opts) => {
-    try {
-      await cmdTypeIp(opts);
-    } catch (e) {
-      console.error("❌ 发生错误:", (e as Error).message);
-      process.exit(1);
-    }
-  });
+  .action(run(cmdTypeIp));
 
 program.parse();
